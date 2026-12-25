@@ -17,23 +17,78 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Merge upstream X and push to this fork
+      - name: Sync all upstream branches and tags
         env:
           GH_TOKEN: ${{ github.token }}
           GIT_TERMINAL_PROMPT: '0'
+        shell: bash
         run: |
           gh auth setup-git --hostname github.com
-          git clone --branch X --single-branch --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" mirror
-          cd mirror
-          git fetch --no-tags https://github.com/Repcz/Tool.git refs/heads/X
-          upstream=$(git rev-parse FETCH_HEAD)
-          base=$(git merge-base HEAD "$upstream")
-          if ! git diff --quiet "$base" "$upstream" -- .github/workflows; then
-            echo 'Upstream workflow changes need review before merging.' >&2
-            exit 1
+          git init --bare --quiet sync.git
+          cd sync.git
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git remote add upstream https://github.com/Repcz/Tool.git
+
+          for remote in origin upstream; do
+            git fetch --no-tags "$remote" \
+              "+refs/heads/*:refs/sync/$remote/heads/*" \
+              "+refs/tags/*:refs/sync/$remote/tags/*"
+          done
+
+          git for-each-ref --format='%(refname)' refs/sync/upstream > upstream-refs.txt
+          updates=()
+          failures=0
+          branches=0
+          tags=0
+
+          while IFS= read -r ref; do
+            name=${ref#refs/sync/upstream/}
+            incoming=$(git rev-parse "$ref")
+            current=$(git rev-parse --verify --quiet "refs/sync/origin/$name" || true)
+
+            if [[ "$name" == tags/* ]]; then
+              tags=$((tags + 1))
+              if [[ -z "$current" ]]; then
+                updates+=("$incoming:refs/$name")
+              elif [[ "$current" != "$incoming" ]]; then
+                echo "Existing tag differs: $name. Keeping the fork's tag." >&2
+                failures=$((failures + 1))
+              fi
+              continue
+            fi
+
+            branches=$((branches + 1))
+            if [[ -n "$current" ]] && git merge-base --is-ancestor "$incoming" "$current"; then
+              continue
+            fi
+
+            if [[ "$name" == heads/X && -n "$current" ]]; then
+              if ! base=$(git merge-base "$current" "$incoming") ||
+                 ! git diff --quiet "$base" "$incoming" -- .github/workflows; then
+                echo "Review upstream workflow changes or disconnected history on $name." >&2
+                failures=$((failures + 1))
+                continue
+              fi
+            fi
+
+            target=$incoming
+            if [[ -n "$current" ]] && ! git merge-base --is-ancestor "$current" "$incoming"; then
+              if ! tree=$(git merge-tree --write-tree "$current" "$incoming"); then
+                printf 'Could not merge %s:\n%s\n' "$name" "$tree" >&2
+                failures=$((failures + 1))
+                continue
+              fi
+              target=$(git -c user.name='github-actions[bot]' \
+                           -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                           commit-tree "$tree" -p "$current" -p "$incoming" \
+                           -m "Merge Repcz/Tool ${name#heads/}")
+            fi
+            updates+=("$target:refs/$name")
+          done < upstream-refs.txt
+
+          if (( ${#updates[@]} )); then
+            git push --atomic origin "${updates[@]}"
           fi
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              merge --no-edit "$upstream"
-          git push origin HEAD:refs/heads/X
-          echo "Upstream X: $upstream" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Checked %s upstream branches and %s tags. Updated %s refs. Needs review: %s.\n' \
+            "$branches" "$tags" "${#updates[@]}" "$failures" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( failures == 0 ))
