@@ -1,0 +1,39 @@
+name: Sync Repcz Tool
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-repcz-tool
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'mengnanen/Tool' && github.ref == 'refs/heads/X'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Merge upstream X and push to this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          gh auth setup-git --hostname github.com
+          git clone --branch X --single-branch --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" mirror
+          cd mirror
+          git fetch --no-tags https://github.com/Repcz/Tool.git refs/heads/X
+          upstream=$(git rev-parse FETCH_HEAD)
+          base=$(git merge-base HEAD "$upstream")
+          if ! git diff --quiet "$base" "$upstream" -- .github/workflows; then
+            echo 'Upstream workflow changes need review before merging.' >&2
+            exit 1
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              merge --no-edit "$upstream"
+          git push origin HEAD:refs/heads/X
+          echo "Upstream X: $upstream" >> "$GITHUB_STEP_SUMMARY"
