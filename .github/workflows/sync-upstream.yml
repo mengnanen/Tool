@@ -58,22 +58,35 @@ jobs:
             fi
 
             branches=$((branches + 1))
-            if [[ -n "$current" ]] && git merge-base --is-ancestor "$incoming" "$current"; then
-              continue
-            fi
-
+            base=""
             if [[ "$name" == heads/X && -n "$current" ]]; then
-              if ! base=$(git merge-base "$current" "$incoming") ||
+              # The second parent records the last upstream snapshot we published.
+              last_sync=$(git log -1 --first-parent --merges \
+                --grep='^Merge Repcz/Tool X$' --format='%P' "$current")
+              read -r fork_parent base extra <<< "$last_sync"
+              if [[ -z "$base" || -n "$extra" ]]; then
+                base=$(git merge-base "$current" "$incoming" || true)
+              fi
+              if [[ -z "$base" ]] ||
                  ! git diff --quiet "$base" "$incoming" -- .github/workflows; then
                 echo "Review upstream workflow changes or disconnected history on $name." >&2
                 failures=$((failures + 1))
                 continue
               fi
+              if [[ "$base" == "$incoming" ]]; then
+                continue
+              fi
+            elif [[ -n "$current" ]] && git merge-base --is-ancestor "$incoming" "$current"; then
+              continue
             fi
 
             target=$incoming
             if [[ -n "$current" ]] && ! git merge-base --is-ancestor "$current" "$incoming"; then
-              if ! tree=$(git merge-tree --write-tree "$current" "$incoming"); then
+              merge_options=(--write-tree)
+              if [[ -n "$base" ]]; then
+                merge_options+=(--merge-base="$base")
+              fi
+              if ! tree=$(git merge-tree "${merge_options[@]}" "$current" "$incoming"); then
                 printf 'Could not merge %s:\n%s\n' "$name" "$tree" >&2
                 failures=$((failures + 1))
                 continue
